@@ -138,7 +138,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="在桌面/应用顶部直接显示动态样式（横屏自动隐藏）"
+                    android:text="根据状态栏与屏幕挖孔自动匹配大小和位置"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
@@ -157,7 +157,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="42dp"
                     android:layout_marginTop="8dp"
-                    android:text="开启无障碍同步（毫秒级跟随状态栏）"
+                    android:text="开启与系统图标对齐"
                     app:cornerRadius="12dp" />
 
                 <com.google.android.material.switchmaterial.SwitchMaterial
@@ -173,62 +173,9 @@
                     android:id="@+id/switchPreview"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="未连耳机时显示测试图标（方便对位）"
+                    android:text="在本页预览顶部图标"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
-
-                <com.google.android.material.switchmaterial.SwitchMaterial
-                    android:id="@+id/switchAutoFollow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="左侧智能紧随（自动避让微信/充电图标）"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp" />
-
-                <TextView
-                    android:id="@+id/tvOverlayX"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="水平位置 X：64 dp"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
-                <SeekBar
-                    android:id="@+id/seekOverlayX"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:max="320" />
-
-                <TextView
-                    android:id="@+id/tvOverlayY"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="垂直位置 Y：12 dp"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
-                <SeekBar
-                    android:id="@+id/seekOverlayY"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:max="56" />
-
-                <TextView
-                    android:id="@+id/tvOverlaySize"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="图标大小：20 dp"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
-                <SeekBar
-                    android:id="@+id/seekOverlaySize"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:max="18" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -251,7 +198,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="图标样式（顶部与通知栏同步）"
+                    android:text="通知卡片图标样式"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -313,7 +260,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="后台隐藏与防杀守护"
+                    android:text="后台运行"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -322,7 +269,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="开启后不在多任务列表显示，避免一键清理误杀；配合系统保活权限可长期稳定运行"
+                    android:text="开启后可在开机、更新或系统回收进程时尝试恢复监听。"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
@@ -331,7 +278,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="最近任务隐藏卡片（防一键清理）"
+                    android:text="在最近任务中隐藏"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
@@ -339,7 +286,7 @@
                     android:id="@+id/switchKeepAlive"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="防杀后台守护（开机自启 + 异常自愈）"
+                    android:text="自动恢复监听"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
@@ -394,7 +341,7 @@
                         android:layout_height="42dp"
                         android:layout_marginEnd="6dp"
                         android:layout_weight="1"
-                        android:text="通知设置(去蓝标)"
+                        android:text="通知卡片设置"
                         android:textSize="12sp"
                         app:cornerRadius="12dp" />
 
@@ -431,7 +378,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="目标耳机（支持 SHEYIN X5）"
+                    android:text="目标耳机"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -443,6 +390,14 @@
                     android:text="默认自动识别当前连接的耳机，也可点击锁定特定设备"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchPreferX5"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="自动识别时优先 SHEYIN X5"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
 
                 <com.google.android.material.chip.ChipGroup
                     android:id="@+id/chipGroupDevices"

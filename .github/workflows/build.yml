@@ -2,32 +2,88 @@ name: Build APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main, codex/btbattery-5]
   workflow_dispatch:
+    inputs:
+      sign_release:
+        description: Sign the release with the existing installation key
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Check out source
         uses: actions/checkout@v4
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
+          distribution: temurin
           java-version: '17'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
-
-      - name: Build Debug APK
-        run: gradle assembleDebug
-
-      - name: Upload APK
+          gradle-version: '9.3.1'
+      - name: Install Android SDK
+        run: sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0'
+      - name: Build APKs and check code
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assemblePreview :app:assembleRelease
+      - name: Verify preview APK
+        run: |
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$apksigner" verify --print-certs app/build/outputs/apk/preview/app-preview.apk
+      - name: Upload installable preview APK
         uses: actions/upload-artifact@v4
         with:
-          name: BtBattery-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: BtBattery-5.0-Preview
+          path: app/build/outputs/apk/preview/app-preview.apk
+          if-no-files-found: error
+      - name: Upload unsigned release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BtBattery-5.0-Unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+      - name: Sign and verify upgrade APK
+        if: github.event_name == 'workflow_dispatch' && inputs.sign_release
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BTBATTERY_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.BTBATTERY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BTBATTERY_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.BTBATTERY_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.BTBATTERY_CERT_SHA256 }}
+        run: |
+          umask 077
+          keystore="$(mktemp)"
+          trap 'rm -f "$keystore"' EXIT
+          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD EXPECTED_CERT; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing signing configuration: $name"
+              exit 1
+            fi
+          done
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          mkdir -p signed
+          "$apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out signed/BtBattery-5.0.apk app/build/outputs/apk/release/app-release-unsigned.apk
+          report="$("$apksigner" verify --print-certs signed/BtBattery-5.0.apk)"
+          actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+            echo "::error::The signed APK certificate does not match the existing installation certificate"
+            exit 1
+          fi
+      - name: Upload verified upgrade APK
+        if: github.event_name == 'workflow_dispatch' && inputs.sign_release
+        uses: actions/upload-artifact@v4
+        with:
+          name: BtBattery-5.0-Upgrade
+          path: signed/BtBattery-5.0.apk
+          if-no-files-found: error

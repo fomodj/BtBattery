@@ -1,69 +1,38 @@
-# BtBattery（蓝牙耳机状态栏电量显示）
+# BtBattery 5.0
 
-一款极简、免 Root、无广告、无联网权限的 Android 蓝牙耳机电量工具，专为小米澎湃 OS（HyperOS）及第三方通用蓝牙耳机（含倍思、奢音 SHEYIN X5 骨传导耳机等）深度优化。
+BtBattery 在应用和通知卡片里显示已连接蓝牙耳机的电量，也可以在屏幕顶部显示电池贴片。应用无需 Root，没有联网权限。最低 Android 8，使用 Android 17 SDK 编译，版本 5.0 继续以 targetSdk 34 运行。
 
-## 核心特性
+## 手机设置
 
-* **顶部状态栏动态贴片（绕过澎湃 OS 限制）**：通过系统悬浮层在桌面/应用顶部状态栏直接渲染实时电量图标，支持 **圆角徽章**、**环形仪表**、**电池框** 3 种样式，按剩余电量自动变色（绿 / 琥珀 / 红）；支持 X/Y 坐标与大小像素级微调，点击穿透不阻挡下拉，横屏看视频/游戏自动隐藏。
-* **下拉通知栏高清进度卡片**：自定义 `RemoteViews` 卡片，一眼看清设备名、大号百分比与彩色进度条，无需二次点击展开。
-* **多通道电量读取与耳机专项适配**：
-  * 综合 `BluetoothHeadset` / `BluetoothA2dp` / `AudioManager` 实时识别活动音频设备，自动过滤同时连接的手表、手环。
-  * 四层电量获取兜底：系统隐藏接口 `getBatteryLevel` → 系统电量广播 → HFP 厂商扩展 AT 指令（`+IPHONEACCEV`）→ BLE 标准电量服务（`0x180F`），特别适配 **SHEYIN X5** 等骨传导/第三方耳机。
-  * 支持「自动识别」与「锁定特定耳机」自由切换。
-* **后台隐藏与防杀守护**：
-  * 支持 **最近任务隐藏卡片**，防止一键清理误杀。
-  * 内置 **开机自启**、**应用更新自动恢复**、**非唤醒低耗守护巡检** 及 **系统电池优化白名单一键申请**。
-* **GitHub Actions 云端自动构建**：无需本地安装 Android Studio，推送代码自动输出可直接安装的 APK。
+1. 打开「耳机电量」，点「启动监听」并允许「附近设备」。支持自动选择耳机，也可以在「目标耳机」锁定设备或优先选择 SHEYIN X5。
+2. 如需顶部贴片，授予悬浮窗权限。贴片使用单色电池轮廓和数字，并自动计算尺寸和位置。可选的无障碍对齐功能读取系统状态栏图标的边界。拿不到图标位置时，应用会尝试按屏幕挖孔定位。全屏、横屏或顶部空间不足时，可在通知卡片内查看电量。
+3. 在「通知卡片设置」允许通知，可选择三种卡片图标。卡片及其状态栏通知图标的可见性由系统控制。
+4. 「设备检测诊断」显示目标耳机、当前或最近一次读数、电量来源、读取时间以及贴片和通知的状态。耳机断开时旧值仅作历史参考，重新连接后会重新确认。耳机可通过系统电量广播、HFP 扩展或标准 BLE 电量服务上报。部分耳机只提供单个数值或以 10% 为单位上报。
+5. 「自动恢复监听」允许应用在开机、覆盖更新或系统回收进程后尝试恢复。手动停止后需要用户重新启动。小米的自启动和省电入口会随系统版本变化，入口失效时会打开应用详情。
 
-## 适用前提
+## 用 GitHub Actions 构建
 
-* **系统版本**：Android 8.0 及以上（`minSdk 26`，针对 Android 14 / 澎湃 OS 适配）。
-* **耳机要求**：支持标准蓝牙 HFP 电量上报、`+IPHONEACCEV` 协议或 BLE 标准电量服务（`0x180F`）。
+推送至 `main` 或 `codex/btbattery-5` 会运行 [Build APK](https://github.com/fomodj/BtBattery/actions/workflows/build.yml)。成功后，从该次运行的 **Artifacts** 下载并解压所需 APK。JDK、Gradle 和 Android SDK 由 GitHub 安装。
 
-## 安装与配置指南
+| 产物 | 用途 |
+| --- | --- |
+| `BtBattery-5.0-Preview` | 已签名，可与正式旧版并行安装。包名为 `com.example.btbattery.preview`。临时调试证书可能随构建变化。 |
+| `BtBattery-5.0-Unsigned` | 正式包名 `com.example.btbattery`、版本代码 `7`。签名后才能安装。 |
+| `BtBattery-5.0-Upgrade` | 手动构建并勾选 `sign_release` 后生成。工作流会检查证书 SHA-256 与旧版一致。 |
 
-### 1. 下载安装 APK
-1. 进入本仓库顶部的 **Actions** 页面，点开最新一次绿勾通过的 **Build APK** 记录。
-2. 在页面底部 **Artifacts** 下载 `BtBattery-APK`，解压安装 `app-debug.apk`。
+## 覆盖安装旧版
 
-### 2. 开启顶部动态状态栏贴片
-1. 打开桌面 **耳机电量**，授予 **附近设备（蓝牙连接）** 与 **通知** 权限。
-2. 点击 **授予悬浮窗权限** 并为本应用开启开关。
-3. 打开 **开启顶部状态栏贴片**，拖动水平 X / 垂直 Y / 大小滑块对齐到状态栏合适位置，并在下方切换喜欢的图标样式（圆角徽章 / 环形仪表 / 电池框）。
+先比对手机上旧版 APK 的签名证书，再选用对应的签名密钥库。可以用 Android SDK 的 `apksigner verify --print-certs 旧版.apk` 查看 SHA-256 指纹。证书指纹用于核验，签名需要原私钥。仓库早期的 Actions 只构建调试包。若当时使用的是临时运行器生成的调试密钥，且未备份该密钥，就无法用相同证书签发覆盖包。此时可以保留旧版并行试用预览包。
 
-### 3. 澎湃 OS（HyperOS）去蓝标与防杀后台推荐设置
-为了实现「**顶部只留动态电量图标 + 无蓝色耳机占位标 + 长期不被杀后台**」，建议在 App 的 **后台隐藏与防杀守护** 卡片内完成以下操作：
+如果持有旧签名密钥，可在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 下配置：
 
-| 配置项 | 操作方式 | 作用 |
-| :--- | :--- | :--- |
-| **最近任务隐藏卡片** | 打开 App 内开关 | 不出现在多任务列表，防一键清理误划掉 |
-| **防杀后台守护** | 打开 App 内开关 | 开机自启、覆盖更新自启、异常退出自动恢复 |
-| **忽略电池优化** | 点「一键申请忽略电池优化」 | 加入 Android 系统 Doze 白名单 |
-| **澎湃自启动** | 点「澎湃自启动」并开启 | 允许开机及后台拉起监听服务 |
-| **省电无限制** | 点「省电无限制」并选 **无限制** | 防止澎湃 OS 墓碑机制清理后台进程 |
-| **隐藏蓝色耳机标** | 点「通知设置(去蓝标)」关闭 **通知图标**（若连下拉卡片也不需要，直接关 **允许通知**） | 去掉澎湃 OS 强行显示的静态蓝色 App 图标 |
+- Secrets `BTBATTERY_KEYSTORE_BASE64`、`BTBATTERY_STORE_PASSWORD`、`BTBATTERY_KEY_ALIAS`、`BTBATTERY_KEY_PASSWORD`。
+- Variable `BTBATTERY_CERT_SHA256`，填旧 APK 的签名证书 SHA-256 指纹。
 
-## 项目结构
+新版工作流合入默认分支后，从 **Run workflow** 勾选 `sign_release`。也可在自己的签名环境用旧私钥签署未签名包。建议保留旧 APK 和签名密钥库的备份。
 
-~~~text
-BtBattery/
-├── .github/workflows/build.yml                        # GitHub Actions 云端自动编译脚本
-├── app/
-│   ├── build.gradle.kts                               # 模块构建配置
-│   └── src/main/
-│       ├── AndroidManifest.xml                        # 权限、前台服务与自启广播声明
-│       ├── java/com/example/btbattery/
-│       │   ├── MainActivity.kt                        # Material 3 交互面板与快捷配置入口
-│       │   ├── BatteryMonitorService.kt               # 多通道蓝牙监听、顶部悬浮贴片与通知卡片渲染
-│       │   ├── BatteryRingView.kt                     # 圆形动态电量仪表盘组件
-│       │   ├── BatteryStateHolder.kt                  # 服务与界面状态同步
-│       │   └── BootReceiver.kt                        # 开机自启与守护拉起广播接收器
-│       └── res/                                       # 矢量图标、Material 3 深浅色主题与通知布局
-├── build.gradle.kts                                   # 根目录构建配置
-├── gradle.properties                                  # Gradle 属性配置
-└── settings.gradle.kts                                # 项目与仓库配置
-~~~
+## 开发
 
-## License
+`gradle :app:testDebugUnitTest :app:lintDebug :app:assemblePreview :app:assembleRelease`。使用 JDK 17、Gradle 9.3.1、Android 平台 37.0 和 Build Tools 36.0.0。
 
-MIT License
+`patch_left_follow.py` 是旧版的历史脚本。新版已在源码中实现自动对齐，请勿对新版运行该脚本。

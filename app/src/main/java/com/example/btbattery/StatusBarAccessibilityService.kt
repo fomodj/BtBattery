@@ -2,168 +2,123 @@ package com.example.btbattery
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlin.math.roundToInt
+
+internal data class StatusBarGeometry(val visible: Boolean, val bar: Rect? = null, val leftIcons: Rect? = null)
 
 class StatusBarAccessibilityService : AccessibilityService() {
-
     companion object {
-        @Volatile
-        var isRunning: Boolean = false
+        internal var geometry: StatusBarGeometry? = null
+            private set
 
-        @Volatile
-        var lastStatusBarVisible: Boolean = true
+        internal var connected: Boolean = false
+            private set
+    }
 
-        @Volatile
-        var lastLeftEdgePx: Int = -1
+    private val handler = Handler(Looper.getMainLooper())
+    private var updateQueued = false
+    private val barUpdate = Runnable {
+        updateQueued = false
+        publish(readGeometry())
     }
 
     override fun onServiceConnected() {
-        super.onServiceConnected()
-        isRunning = true
-        syncNow()
+        connected = true
+        handler.post(barUpdate)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event != null && event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            val pkg = event.packageName?.toString()
-            if (pkg != null && pkg != "com.android.systemui") {
-                return
-            }
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            event.packageName?.toString() != "com.android.systemui"
+        ) return
+        if (!updateQueued) {
+            updateQueued = true
+            handler.postDelayed(barUpdate, 120)
         }
-        syncNow()
     }
 
-    override fun onInterrupt() {
-    }
+    override fun onInterrupt() = Unit
 
     override fun onDestroy() {
-        isRunning = false
-        lastStatusBarVisible = true
-        lastLeftEdgePx = -1
+        handler.removeCallbacks(barUpdate)
+        connected = false
+        publish(null)
         super.onDestroy()
     }
 
-    private fun syncNow() {
-        val statusBarWin = findStatusBarWindow()
-        val visible = statusBarWin != null
-
-        if (statusBarWin != null) {
-            val barBounds = Rect()
-            statusBarWin.getBoundsInScreen(barBounds)
-            val rootNode = try {
-                statusBarWin.root
-            } catch (_: Exception) {
-                null
-            }
-            if (rootNode != null) {
-                val maxRight = findLeftGroupMaxRight(rootNode, barBounds.bottom)
-                safeRecycle(rootNode)
-                if (maxRight > 0 && lastLeftEdgePx != maxRight) {
-                    lastLeftEdgePx = maxRight
-                    BatteryMonitorService.onAccessibilityLeftEdgeChanged(maxRight)
-                }
-            }
-        }
-
-        if (lastStatusBarVisible != visible) {
-            lastStatusBarVisible = visible
-            BatteryMonitorService.onAccessibilityStatusBarChanged(visible)
+    private fun publish(next: StatusBarGeometry?) {
+        if (geometry != next) {
+            geometry = next
+            BatteryMonitorService.onStatusBarGeometryChanged()
         }
     }
 
-    private fun findStatusBarWindow(): AccessibilityWindowInfo? {
-        val winList = try {
-            windows
-        } catch (_: Exception) {
-            null
-        } ?: return null
-
-        if (winList.isEmpty()) return null
-
-        val minBarWidth = resources.displayMetrics.widthPixels / 2
-        val rect = Rect()
-        for (w in winList) {
-            if (w.type == AccessibilityWindowInfo.TYPE_SYSTEM) {
-                w.getBoundsInScreen(rect)
-                if (rect.top <= 12 && rect.bottom > 0 && rect.width() >= minBarWidth) {
-                    return w
+    private fun readGeometry(): StatusBarGeometry? {
+        val metrics = resources.displayMetrics
+        val maxHeight = (64 * metrics.density).roundToInt()
+        val all = windows
+        if (all.isEmpty()) return null
+        for (window in all) {
+            if (window.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
+            val bounds = Rect().also(window::getBoundsInScreen)
+            if (bounds.top !in 0..maxHeight || bounds.height() !in 1..maxHeight ||
+                bounds.width() < metrics.widthPixels * 0.75f
+            ) continue
+            val root = window.root ?: continue
+            try {
+                if (root.packageName?.toString() == "com.android.systemui") {
+                    val icons = leftIconBounds(root, bounds, metrics.density)
+                    return StatusBarGeometry(true, bounds, icons)
                 }
+            } finally {
+                recycle(root)
             }
         }
+        // A system build can omit the bar from the accessibility tree. Let the window insets decide.
         return null
     }
 
-    private fun findLeftGroupMaxRight(root: AccessibilityNodeInfo, barBottom: Int): Int {
-        val dm = resources.displayMetrics
-        val screenWidth = dm.widthPixels
-        val density = dm.density
-        // 限制在居中前摄挖孔左侧区域内，避免误扫到居中灵动胶囊或右侧网速/信号图标
-        val maxLeftZonePx = (screenWidth * 0.43f).toInt()
-        val maxItemWidthPx = (96f * density).toInt()
-        val minItemWidthPx = (4f * density).toInt()
-        val minItemHeightPx = (8f * density).toInt()
-        val maxBarBottom = if (barBottom > 0) barBottom + (8f * density).toInt() else (56f * density).toInt()
-
-        var maxRight = -1
-        var visited = 0
-        val rect = Rect()
-        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-        stack.addLast(root to 0)
-
-        while (stack.isNotEmpty() && visited < 160) {
-            val (node, depth) = stack.removeLast()
-            visited++
-
-            val isRoot = (node === root)
-            try {
-                if (node.isVisibleToUser && node.packageName?.toString() != packageName) {
-                    node.getBoundsInScreen(rect)
-                    val childCount = node.childCount
-                    val cls = node.className?.toString() ?: ""
-                    val isLeafWidget = childCount == 0 && (
-                        cls.contains("TextView") ||
-                            cls.contains("ImageView") ||
-                            (rect.width() in minItemWidthPx..maxItemWidthPx && rect.height() >= minItemHeightPx)
-                        )
-
-                    if (isLeafWidget &&
-                        rect.top >= 0 &&
-                        rect.bottom <= maxBarBottom &&
-                        rect.left >= 0 &&
-                        rect.right <= maxLeftZonePx &&
-                        rect.width() in minItemWidthPx..maxItemWidthPx
-                    ) {
-                        if (rect.right > maxRight) {
-                            maxRight = rect.right
-                        }
+    private fun leftIconBounds(root: AccessibilityNodeInfo, bar: Rect, density: Float): Rect? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        root.addChildrenTo(queue)
+        val merged = Rect()
+        val bounds = Rect()
+        val center = bar.centerX()
+        val minSize = (6 * density).roundToInt()
+        val maxSize = (112 * density).roundToInt()
+        try {
+            repeat(120) {
+                val node = queue.removeFirstOrNull() ?: return merged.takeUnless { it.isEmpty }
+                try {
+                    if (!node.isVisibleToUser) return@repeat
+                    if (node.childCount > 0) {
+                        node.addChildrenTo(queue)
+                        return@repeat
                     }
-
-                    if (depth < 14 && childCount > 0) {
-                        for (i in 0 until childCount) {
-                            val child = node.getChild(i)
-                            if (child != null) {
-                                stack.addLast(child to (depth + 1))
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                if (!isRoot) {
-                    safeRecycle(node)
+                    node.getBoundsInScreen(bounds)
+                    if (bar.contains(bounds) && bounds.right <= center - minSize &&
+                        bounds.width() in minSize..maxSize && bounds.height() in minSize..maxSize
+                    ) merged.union(bounds)
+                } finally {
+                    recycle(node)
                 }
             }
+            return merged.takeUnless { it.isEmpty }
+        } finally {
+            queue.forEach(::recycle)
         }
-        return maxRight
     }
 
-    private fun safeRecycle(node: AccessibilityNodeInfo) {
-        try {
-            @Suppress("DEPRECATION")
-            node.recycle()
-        } catch (_: Exception) {
-        }
+    private fun AccessibilityNodeInfo.addChildrenTo(queue: ArrayDeque<AccessibilityNodeInfo>) {
+        for (i in 0 until childCount.coerceAtMost(48)) getChild(i)?.let(queue::addLast)
     }
+
+    @Suppress("DEPRECATION")
+    private fun recycle(node: AccessibilityNodeInfo) = node.recycle()
+
 }

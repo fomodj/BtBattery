@@ -1,12 +1,26 @@
 package com.example.btbattery
 
 import android.annotation.SuppressLint
-import android.app.*
-import android.bluetooth.*
-import android.content.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.*
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -14,46 +28,25 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.Settings
-import android.view.Gravity
-import android.view.WindowManager
-import android.animation.ValueAnimator
-import android.view.WindowInsets
-import android.view.WindowInsetsAnimation
-import android.view.animation.PathInterpolator
-import android.widget.ImageView
-import android.widget.FrameLayout
+import android.text.format.DateFormat
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.IconCompat
+import java.util.Date
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
+@SuppressLint("MissingPermission")
 class BatteryMonitorService : Service() {
-
     companion object {
         const val CHANNEL_ID = "bt_battery_channel_v3"
         const val NOTIFY_ID = 1001
-        const val ACTION_BATTERY_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
-        const val EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
         const val ACTION_REFRESH = "com.example.btbattery.ACTION_REFRESH"
-        const val ACTION_UPDATE_OVERLAY = "com.example.btbattery.ACTION_UPDATE_OVERLAY"
-        const val ACTION_KEEP_ALIVE = "com.example.btbattery.ACTION_KEEP_ALIVE"
 
         const val PREFS_NAME = "bt_battery_prefs"
         const val KEY_ICON_STYLE = "icon_style_v3"
         const val KEY_PINNED_ADDRESS = "pinned_device_address"
-
+        const val KEY_PREFER_X5 = "prefer_x5"
         const val KEY_OVERLAY_ENABLED = "overlay_enabled"
-        const val KEY_OVERLAY_PREVIEW = "overlay_preview"
-        const val KEY_OVERLAY_X = "overlay_x_dp"
-        const val KEY_OVERLAY_Y = "overlay_y_dp"
-        const val KEY_OVERLAY_SIZE = "overlay_size_dp"
-        const val KEY_AUTO_FOLLOW_LEFT = "overlay_auto_follow_left"
-        const val KEY_FOLLOW_GAP_DP = "overlay_follow_gap_dp"
-
         const val KEY_HIDE_RECENTS = "hide_from_recents"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
         const val KEY_USER_STOPPED = "user_manually_stopped"
@@ -62,738 +55,466 @@ class BatteryMonitorService : Service() {
         const val STYLE_RING = 1
         const val STYLE_BATTERY = 2
 
-        @Volatile
-        var instance: BatteryMonitorService? = null
+        private const val ACTION_BATTERY_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
+        private const val EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
+        private const val BLE_RETRY_MS = 5 * 60 * 1000L
+        private const val DISPLAY_REFRESH_MS = 60_000L
+        private var instance: BatteryMonitorService? = null
 
-        fun onAccessibilityStatusBarChanged(visible: Boolean) {
-            instance?.handleExternalStatusBarVisibility(visible)
+        internal fun onStatusBarGeometryChanged() {
+            instance?.publishUi()
         }
 
-        fun onAccessibilityLeftEdgeChanged(rightPx: Int) {
-            instance?.handleExternalLeftEdgeChanged(rightPx)
+        internal fun updatePresentation(preview: Boolean) {
+            instance?.let { service ->
+                service.preview = preview
+                service.publishUi()
+            }
         }
-
-        private const val WATCHDOG_REQ_CODE = 2001
-        private const val RESTART_REQ_CODE = 2002
-
-        private val BATTERY_SERVICE_UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
-        private val BATTERY_LEVEL_CHAR_UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val cachedLevels = ConcurrentHashMap<String, Int>()
-    private var headsetProxy: BluetoothProfile? = null
-    private var a2dpProxy: BluetoothProfile? = null
-    private var activeGatt: BluetoothGatt? = null
-    private var isForegroundStarted = false
-    private var lastGattAttemptMs = 0L
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
+    private val adapter get() = getSystemService(BluetoothManager::class.java)?.adapter
+    private val audioManager by lazy { getSystemService(AudioManager::class.java) }
+    private val readings = BatteryReadings()
+    private val profiles = mutableMapOf<Int, BluetoothProfile>()
+    private val requestedProfiles = mutableSetOf<Int>()
+    private val retryAt = mutableMapOf<String, Long>()
+    private val bleStatus = mutableMapOf<String, String>()
+    private val lastSystemLevel = mutableMapOf<String, Int>()
+    private val previouslyDisconnected = mutableSetOf<String>()
+    private var connectedAddresses = emptySet<String>()
+    private var targetAddress: String? = null
+    private var ui = BatteryUiState()
+    private var preview = false
+    private var ready = false
+    private var receiversRegistered = false
+    private var foregroundStarted = false
+    private var manualRead = false
+    private var lastNotification: Triple<String, Int, Int>? = null
+    private val overlay by lazy { StatusBarOverlay(this, ::publishUi) }
+    private val gattReader by lazy {
+        GattBatteryReader(this, handler) { address, level, status ->
+            if (ready && address == targetAddress && address in connectedAddresses) {
+                if (level != null) readings.record(address, level, BatterySource.BLE, SystemClock.elapsedRealtime())
+                bleStatus[address] = status
+                scheduleRefresh()
+            }
+        }
+    }
 
-    private var overlayView: FrameLayout? = null
-    private var overlayIconView: ImageView? = null
-    private var overlaySlideDistance: Float = 0f
-    private var isInsetsAnimating: Boolean = false
-    private var currentConnectedLevel: Int = -1
-    private var isStatusBarVisible: Boolean = true
-    private var currentOverlayX: Int = -1
-    private var xSlideAnimator: ValueAnimator? = null
+    private val refresh = Runnable { refreshDevices() }
+    private val settleRefresh = Runnable { refreshDevices() }
+    private val periodicRefresh = object : Runnable {
+        override fun run() {
+            if (!ready) return
+            refreshDevices()
+            handler.postDelayed(this, DISPLAY_REFRESH_MS)
+        }
+    }
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-            when (profile) {
-                BluetoothProfile.HEADSET -> headsetProxy = proxy
-                BluetoothProfile.A2DP -> a2dpProxy = proxy
+            if (!ready) {
+                adapter?.closeProfileProxy(profile, proxy)
+                return
             }
-            refreshAudioDeviceBattery()
+            profiles[profile] = proxy
+            scheduleRefresh()
         }
 
         override fun onServiceDisconnected(profile: Int) {
-            when (profile) {
-                BluetoothProfile.HEADSET -> headsetProxy = null
-                BluetoothProfile.A2DP -> a2dpProxy = null
-            }
+            profiles.remove(profile)
+            requestedProfiles.remove(profile)
+            scheduleRefresh()
         }
     }
 
-    private val btReceiver = object : BroadcastReceiver() {
+    private val audioCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = scheduleRefresh(settle = true)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = scheduleRefresh(settle = true)
+    }
+
+    private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (!ready || !MonitorStart.hasBluetoothPermission(this@BatteryMonitorService)) {
+                scheduleRefresh()
+                return
+            }
             when (intent.action) {
                 ACTION_BATTERY_CHANGED -> {
                     val device = getDeviceExtra(intent)
                     val level = intent.getIntExtra(EXTRA_BATTERY_LEVEL, -1)
                     if (device != null && level in 0..100) {
-                        cachedLevels[device.address] = level
+                        lastSystemLevel[device.address] = level
+                        readings.record(device.address, level, BatterySource.SYSTEM_EVENT, SystemClock.elapsedRealtime())
                     }
                 }
-                BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT -> {
-                    parseVendorBatteryEvent(intent)
+                BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT -> recordHfpReading(intent)
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON) {
+                        requestAudioProfiles()
+                    }
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    if (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR) == BluetoothDevice.BOND_NONE) {
+                        getDeviceExtra(intent)?.address?.let(::invalidateConnection)
+                    }
+                }
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                "android.bluetooth.action.LE_AUDIO_CONNECTION_STATE_CHANGED" -> {
+                    if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED) {
+                        getDeviceExtra(intent)?.address?.let { address ->
+                            // A different connected audio profile can keep this device active.
+                            if (profiles.values.none { it.connectedDevices.any { device -> device.address == address } }) {
+                                invalidateConnection(address)
+                            }
+                        }
+                    }
                 }
             }
-            refreshAudioDeviceBattery()
-            mainHandler.postDelayed({ refreshAudioDeviceBattery() }, 1200)
+            scheduleRefresh(settle = true)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
+        if (!MonitorStart.hasBluetoothPermission(this) || prefs.getBoolean(KEY_USER_STOPPED, false)) {
+            if (!prefs.getBoolean(KEY_USER_STOPPED, false)) {
+                MonitorStart.recordFailure(this, "启动监听", "缺少附近设备权限")
+            }
+            stopSelf()
+            return
+        }
         createNotificationChannel()
-
-        val manager = getSystemService(BluetoothManager::class.java)
-        manager?.adapter?.let { adapter ->
-            adapter.getProfileProxy(this, profileListener, BluetoothProfile.HEADSET)
-            adapter.getProfileProxy(this, profileListener, BluetoothProfile.A2DP)
+        try {
+            showIdleNotification("等待耳机连接")
+        } catch (_: SecurityException) {
+            MonitorStart.recordFailure(this, "启动监听", "系统未授权启动前台监听")
+            stopSelf()
+            return
+        } catch (_: IllegalStateException) {
+            MonitorStart.recordFailure(this, "启动监听", "系统限制后台启动，请打开应用恢复监听")
+            stopSelf()
+            return
         }
 
-        val mainFilter = IntentFilter().apply {
-            addAction(ACTION_BATTERY_CHANGED)
-            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
-            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
-            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
-            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
-            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        ready = true
+        instance = this
+        MonitorStart.clearFailure(this)
+        try {
+            registerBluetoothReceivers()
+            audioManager?.registerAudioDeviceCallback(audioCallback, handler)
+            requestAudioProfiles()
+            handler.postDelayed(periodicRefresh, DISPLAY_REFRESH_MS)
+        } catch (_: SecurityException) {
+            stopForPermission()
         }
-        ContextCompat.registerReceiver(this, btReceiver, mainFilter, ContextCompat.RECEIVER_EXPORTED)
-
-        val vendorFilter = IntentFilter(BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT).apply {
-            addCategory(BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_COMPANY_ID_CATEGORY + ".76")
-        }
-        ContextCompat.registerReceiver(this, btReceiver, vendorFilter, ContextCompat.RECEIVER_EXPORTED)
-
-        showIdleNotification("等待耳机连接")
-        syncWatchdogSchedule()
-        refreshAudioDeviceBattery()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        syncWatchdogSchedule()
-        if (intent?.action == ACTION_UPDATE_OVERLAY) {
-            updateOverlayView()
-            return START_STICKY
-        }
-        refreshAudioDeviceBattery()
-        return START_STICKY
+        if (!ready) return START_NOT_STICKY
+        if (intent?.action == ACTION_REFRESH) manualRead = true
+        refreshDevices()
+        return if (prefs.getBoolean(KEY_KEEP_ALIVE, true)) START_STICKY else START_NOT_STICKY
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        super.onTaskRemoved(rootIntent)
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val keepAlive = prefs.getBoolean(KEY_KEEP_ALIVE, true)
-        val userStopped = prefs.getBoolean(KEY_USER_STOPPED, false)
-        if (keepAlive && !userStopped) {
-            scheduleQuickRestart()
-        }
-    }
-
-    private fun buildKeepAlivePendingIntent(reqCode: Int): PendingIntent {
-        val intent = Intent(this, BootReceiver::class.java).apply {
-            action = ACTION_KEEP_ALIVE
-        }
-        return PendingIntent.getBroadcast(
-            this,
-            reqCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
-
-    private fun syncWatchdogSchedule() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val keepAlive = prefs.getBoolean(KEY_KEEP_ALIVE, true)
-        val userStopped = prefs.getBoolean(KEY_USER_STOPPED, false)
-        val am = getSystemService(AlarmManager::class.java) ?: return
-        val pi = buildKeepAlivePendingIntent(WATCHDOG_REQ_CODE)
-
-        if (keepAlive && !userStopped) {
-            // 非唤醒式低耗守护：不打断深度休眠，仅在手机亮屏活动间隙自动检查并复活进程
-            am.setInexactRepeating(
-                AlarmManager.ELAPSED_REALTIME,
-                SystemClock.elapsedRealtime() + AlarmManager.INTERVAL_FIFTEEN_MINUTES,
-                AlarmManager.INTERVAL_FIFTEEN_MINUTES,
-                pi
-            )
-        } else {
-            am.cancel(pi)
-        }
-    }
-
-    private fun scheduleQuickRestart() {
-        try {
-            val am = getSystemService(AlarmManager::class.java) ?: return
-            val pi = buildKeepAlivePendingIntent(RESTART_REQ_CODE)
-            am.set(
-                AlarmManager.ELAPSED_REALTIME,
-                SystemClock.elapsedRealtime() + 1500L,
-                pi
-            )
-        } catch (_: Exception) {
-        }
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        updateOverlayView()
-    }
-
-    private fun parseVendorBatteryEvent(intent: Intent) {
-        try {
-            val cmd = intent.getStringExtra(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD) ?: return
-            val device = getDeviceExtra(intent) ?: return
-            val rawArgs = intent.extras?.get(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_ARGS) as? Array<*> ?: return
-            if (cmd.contains("IPHONEACCEV", ignoreCase = true) && rawArgs.size >= 3) {
-                var i = 1
-                while (i + 1 < rawArgs.size) {
-                    val key = rawArgs[i]?.toString()?.toIntOrNull()
-                    val value = rawArgs[i + 1]?.toString()?.toIntOrNull()
-                    if (key == 1 && value != null && value in 0..9) {
-                        cachedLevels[device.address] = (value + 1) * 10
-                        break
-                    }
-                    i += 2
-                }
+    private fun registerBluetoothReceivers() {
+        val connections = IntentFilter().apply {
+            addAction(ACTION_BATTERY_CHANGED)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addAction("android.bluetooth.action.LE_AUDIO_CONNECTION_STATE_CHANGED")
             }
-        } catch (_: Exception) {
+        }
+        ContextCompat.registerReceiver(this, bluetoothReceiver, connections, ContextCompat.RECEIVER_EXPORTED)
+        receiversRegistered = true
+        val vendor = IntentFilter(BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT).apply {
+            addCategory(BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_COMPANY_ID_CATEGORY + ".76")
+        }
+        ContextCompat.registerReceiver(this, bluetoothReceiver, vendor, ContextCompat.RECEIVER_EXPORTED)
+    }
+
+    private fun requestAudioProfiles() {
+        val bluetooth = adapter ?: return
+        val profileIds = mutableListOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) profileIds.add(BluetoothProfile.LE_AUDIO)
+        profileIds.filterNot { it in requestedProfiles }.forEach { profile ->
+            if (bluetooth.getProfileProxy(this, profileListener, profile)) requestedProfiles.add(profile)
         }
     }
 
-    private fun isLikelyWatchOrBand(device: BluetoothDevice): Boolean {
-        val major = device.bluetoothClass?.majorDeviceClass
-        if (major == BluetoothClass.Device.Major.WEARABLE) return true
-        val upper = (device.name ?: "").uppercase(Locale.ROOT)
-        return upper.contains("WATCH") || upper.contains("BAND") || upper.contains("手环") || upper.contains("手表")
+    private fun scheduleRefresh(settle: Boolean = false) {
+        if (!ready) return
+        handler.removeCallbacks(refresh)
+        handler.postDelayed(refresh, 120)
+        if (settle) {
+            handler.removeCallbacks(settleRefresh)
+            handler.postDelayed(settleRefresh, 900)
+        }
     }
 
-    private fun isPriorityHeadphone(name: String): Boolean {
-        val upper = name.uppercase(Locale.ROOT)
-        return upper.contains("SHEYIN") || upper == "X5" || upper.contains("X5") || upper.contains("奢音")
+    private fun invalidateConnection(address: String) {
+        readings.disconnected(address)
+        previouslyDisconnected.add(address)
+        retryAt.remove(address)
+        bleStatus.remove(address)
+        if (gattReader.isReading(address)) gattReader.cancel()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun refreshAudioDeviceBattery() {
-        val manager = getSystemService(BluetoothManager::class.java)
-        val adapter = manager?.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            updateUiAndIdle("蓝牙未开启", "请先打开手机蓝牙", "蓝牙适配器未启用", emptyList())
+    private fun recordHfpReading(intent: Intent) {
+        val cmd = intent.getStringExtra(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD)
+        if (!cmd?.removePrefix("+").equals("IPHONEACCEV", ignoreCase = true)) return
+        val address = getDeviceExtra(intent)?.address ?: return
+        @Suppress("DEPRECATION")
+        val args = intent.extras?.get(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_ARGS) as? Array<*> ?: return
+        val count = args.firstOrNull()?.toString()?.toIntOrNull() ?: return
+        if (count <= 0 || count > (args.size - 1) / 2) return
+        repeat(count) { index ->
+            val key = args[index * 2 + 1]?.toString()?.toIntOrNull()
+            val level = args[index * 2 + 2]?.toString()?.toIntOrNull()
+            if (key == 1 && level != null && level in 0..9) {
+                readings.record(address, (level + 1) * 10, BatterySource.HFP, SystemClock.elapsedRealtime())
+                return
+            }
+        }
+    }
+
+    private fun refreshDevices() {
+        if (!ready) return
+        if (!MonitorStart.hasBluetoothPermission(this)) {
+            stopForPermission()
             return
         }
-
-        val bonded = try {
-            adapter.bondedDevices ?: emptySet()
+        try {
+            readConnectedDevices()
         } catch (_: SecurityException) {
-            updateUiAndIdle("缺少蓝牙权限", "请授予「附近设备」权限", "无 BLUETOOTH_CONNECT 权限", emptyList())
+            stopForPermission()
+        }
+    }
+
+    private fun readConnectedDevices() {
+        val bluetooth = adapter
+        if (bluetooth == null || !bluetooth.isEnabled) {
+            connectedAddresses.forEach(::invalidateConnection)
+            readings.clearActive()
+            connectedAddresses = emptySet()
+            setTarget(null)
+            ui = BatteryUiState(
+                serviceRunning = true, deviceName = "蓝牙未开启",
+                deviceSubtitle = "打开手机蓝牙后会自动刷新", diagnosticLog = "监听正常 · 等待蓝牙开启"
+            )
+            publishUi()
             return
         }
-
-        val connectedMap = LinkedHashMap<String, BluetoothDevice>()
-        try {
-            headsetProxy?.connectedDevices?.forEach { connectedMap[it.address] = it }
-            a2dpProxy?.connectedDevices?.forEach { connectedMap[it.address] = it }
-        } catch (_: SecurityException) {}
-
-        val activeAudioAddresses = HashSet<String>()
-        val activeAudioNames = HashSet<String>()
-        try {
-            val audioManager = getSystemService(AudioManager::class.java)
-            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.forEach { info ->
-                val isBtAudio = info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                if (isBtAudio) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info.address.isNotBlank()) {
-                        activeAudioAddresses.add(info.address.uppercase(Locale.ROOT))
-                    }
-                    info.productName?.toString()?.let { activeAudioNames.add(it.uppercase(Locale.ROOT)) }
-                }
-            }
-        } catch (_: Exception) {}
-
-        bonded.forEach { dev ->
-            val addrUpper = dev.address.uppercase(Locale.ROOT)
-            val nameUpper = (dev.name ?: "").uppercase(Locale.ROOT)
-            val connectedByAudio = activeAudioAddresses.contains(addrUpper) || activeAudioNames.contains(nameUpper)
-            val connectedByReflect = isDeviceConnectedReflection(dev)
-            if (connectedByAudio || connectedByReflect) {
-                connectedMap[dev.address] = dev
-            }
+        requestAudioProfiles()
+        val bonded = bluetooth.bondedDevices.orEmpty()
+        val connected = linkedMapOf<String, BluetoothDevice>()
+        profiles.values.forEach { profile -> profile.connectedDevices.forEach { connected[it.address] = it } }
+        val outputs = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty().filter {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        }
+        val audioAddresses = outputs.mapNotNull {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.address.takeIf(String::isNotBlank) else null
+        }.toSet()
+        val outputNames = outputs.mapNotNull { it.productName?.toString()?.lowercase(Locale.ROOT) }.toSet()
+        val byName = bonded.groupBy { it.name?.lowercase(Locale.ROOT) }
+        val pinned = prefs.getString(KEY_PINNED_ADDRESS, "").orEmpty()
+        val preferX5 = prefs.getBoolean(KEY_PREFER_X5, false)
+        bonded.forEach { device ->
+            val name = device.name?.lowercase(Locale.ROOT)
+            val uniqueOutput = name != null && name in outputNames && byName[name]?.size == 1
+            val isAudio = device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO
+            val matched = device.address in audioAddresses || uniqueOutput ||
+                Build.VERSION.SDK_INT >= 37 && (isAudio || device.address == pinned) &&
+                (device.isConnected(BluetoothDevice.TRANSPORT_BREDR) || device.isConnected(BluetoothDevice.TRANSPORT_LE))
+            if (matched) connected[device.address] = device
+        }
+        (connectedAddresses - connected.keys).forEach(::invalidateConnection)
+        val now = SystemClock.elapsedRealtime()
+        val newConnections = connected.keys - connectedAddresses
+        connectedAddresses = connected.keys.toSet()
+        connected.forEach { (address, device) ->
+            if (address in newConnections || manualRead) readSystemSnapshot(device, now)
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val pinnedAddr = prefs.getString(KEY_PINNED_ADDRESS, "") ?: ""
-
-        val pairedUiList = bonded
-            .filter { dev -> !isLikelyWatchOrBand(dev) || dev.address.equals(pinnedAddr, ignoreCase = true) }
+        val a2dp = profiles[BluetoothProfile.A2DP] as? BluetoothA2dp
+        val target = if (pinned.isNotEmpty()) {
+            connected[pinned]
+        } else {
+            connected.values.filterNot(::isWearable).sortedWith(
+                compareByDescending<BluetoothDevice> { a2dp?.isA2dpPlaying(it) == true }
+                    .thenByDescending { it.address in audioAddresses }
+                    .thenByDescending { preferX5 && isX5(it.name.orEmpty()) }
+                    .thenByDescending { it.address == targetAddress }
+                    .thenByDescending { readings.current(it.address, now) != null }
+                    .thenBy { it.address }
+            ).firstOrNull()
+        }
+        setTarget(target?.address)
+        val paired = (bonded + connected.values).distinctBy { it.address }
+            .filter { !isWearable(it) || it.address == pinned }
             .map { dev ->
-                val isConn = connectedMap.containsKey(dev.address)
-                val lvl = resolveBatteryLevel(dev)
-                PairedDeviceInfo(
-                    name = dev.name ?: dev.address,
-                    address = dev.address,
-                    connected = isConn,
-                    battery = if (isConn) lvl else -1
-                )
-            }
-            .sortedWith(compareByDescending<PairedDeviceInfo> { it.connected }.thenByDescending { isPriorityHeadphone(it.name) })
+                val isConnected = dev.address in connectedAddresses
+                PairedDeviceInfo(dev.name ?: "未命名设备", dev.address, isConnected,
+                    if (isConnected) readings.current(dev.address, now)?.level ?: -1 else -1)
+            }.sortedWith(compareByDescending<PairedDeviceInfo> { it.connected }.thenBy { it.name })
 
-        val candidates = connectedMap.values.filter { dev ->
-            if (pinnedAddr.isNotEmpty()) {
-                dev.address.equals(pinnedAddr, ignoreCase = true)
-            } else {
-                !isLikelyWatchOrBand(dev)
-            }
-        }.sortedWith(
-            compareByDescending<BluetoothDevice> { isPriorityHeadphone(it.name ?: "") }
-                .thenByDescending { resolveBatteryLevel(it) in 0..100 }
-        )
-
-        val logBuilder = StringBuilder()
-        if (pinnedAddr.isNotEmpty()) {
-            logBuilder.append("当前模式：已锁定设备 ($pinnedAddr)\n")
+        val refreshRequested = manualRead
+        manualRead = false
+        if (target == null) {
+            val title = if (pinned.isNotEmpty()) "已锁定的耳机未连接" else "未检测到已连接耳机"
+            ui = BatteryUiState(
+                serviceRunning = true, deviceName = title, deviceSubtitle = "连上耳机后会自动更新",
+                diagnosticLog = if (pinned.isNotEmpty()) "监听正常 · 锁定模式" else "监听正常 · 自动识别",
+                pairedDevices = paired
+            )
         } else {
-            logBuilder.append("当前模式：自动识别（已自动过滤手表/手环）\n")
+            ui = describeTarget(target, paired, pinned.isNotEmpty(), now, refreshRequested)
         }
+        publishUi()
+    }
 
-        if (candidates.isEmpty()) {
-            logBuilder.append("当前无已连接的目标耳机\n")
-            if (connectedMap.isNotEmpty()) {
-                logBuilder.append("其他已连接蓝牙：")
-                logBuilder.append(connectedMap.values.joinToString("、") { it.name ?: it.address })
-                logBuilder.append("\n")
+    private fun setTarget(address: String?) {
+        if (targetAddress != address) {
+            gattReader.cancel()
+            targetAddress?.takeIf { bleStatus[it] == "正在读取 BLE 电量" }?.let {
+                retryAt.remove(it)
+                bleStatus.remove(it)
             }
-            logBuilder.append("若奢音 X5 处于本地 MP3 模式，蓝牙会暂时断开。")
-            updateUiAndIdle("未检测到已连接耳机", "连上耳机后顶部自动显示电量", logBuilder.toString().trim(), pairedUiList)
-            return
+            targetAddress = address
         }
+    }
 
-        val target = candidates.first()
+    private fun readSystemSnapshot(device: BluetoothDevice, now: Long) {
+        val address = device.address
+        val level = getBatteryLevelReflection(device)
+        if (level !in 0..100) return
+        val last = lastSystemLevel.put(address, level)
+        val reading = readings.current(address, now)
+        if (address in previouslyDisconnected && last == level && reading == null) return
+        if (address in previouslyDisconnected && last == level && reading?.source == BatterySource.SYSTEM_SNAPSHOT) return
+        if (reading == null || last != level) readings.record(address, level, BatterySource.SYSTEM_SNAPSHOT, now)
+    }
+
+    private fun describeTarget(
+        target: BluetoothDevice, paired: List<PairedDeviceInfo>, locked: Boolean, now: Long, refreshRequested: Boolean
+    ): BatteryUiState {
+        val address = target.address
         val name = target.name ?: "蓝牙耳机"
-        val reflectLevel = getBatteryLevelReflection(target)
-        val cacheLevel = cachedLevels[target.address] ?: -1
-        val finalLevel = if (reflectLevel in 0..100) reflectLevel else cacheLevel
-
-        candidates.forEach { dev ->
-            val rLvl = getBatteryLevelReflection(dev)
-            val cLvl = cachedLevels[dev.address] ?: -1
-            val devName = dev.name ?: dev.address
-            logBuilder.append("• [已连接] $devName | 系统:$rLvl% 扩展:$cLvl%\n")
+        val value = readings.current(address, now)
+        val last = readings.last(address)
+        if (value == null && !gattReader.isReading(address) && (refreshRequested || now >= (retryAt[address] ?: 0L))) {
+            retryAt[address] = now + BLE_RETRY_MS
+            bleStatus[address] = "正在读取 BLE 电量"
+            gattReader.start(target)
         }
-
-        if (finalLevel in 0..100) {
-            currentConnectedLevel = finalLevel
-            updateConnectedNotification(name, finalLevel)
-            updateOverlayView()
-            BatteryStateHolder.update(
-                BatteryUiState(
-                    serviceRunning = true,
-                    deviceName = name,
-                    deviceSubtitle = "已连接 · 顶部与通知栏同步中",
-                    batteryLevel = finalLevel,
-                    diagnosticLog = logBuilder.toString().trim(),
-                    pairedDevices = pairedUiList
-                )
-            )
-        } else {
-            currentConnectedLevel = -1
-            val now = System.currentTimeMillis()
-            if (now - lastGattAttemptMs > 8000L) {
-                lastGattAttemptMs = now
-                tryReadGattBattery(target)
-            }
-            showIdleNotification("$name 已连接（获取电量中）")
-            updateOverlayView()
-            BatteryStateHolder.update(
-                BatteryUiState(
-                    serviceRunning = true,
-                    deviceName = name,
-                    deviceSubtitle = "已连接，尝试读取 HFP/BLE 电量...",
-                    batteryLevel = -1,
-                    diagnosticLog = (logBuilder.toString() + "正在通过 BLE 电量服务(0x180F)兜底读取...").trim(),
-                    pairedDevices = pairedUiList
-                )
-            )
-        }
-    }
-
-    private fun resolveBatteryLevel(device: BluetoothDevice): Int {
-        val reflectLevel = getBatteryLevelReflection(device)
-        if (reflectLevel in 0..100) return reflectLevel
-        return cachedLevels[device.address] ?: -1
-    }
-
-    private fun updateUiAndIdle(title: String, sub: String, log: String, list: List<PairedDeviceInfo>) {
-        currentConnectedLevel = -1
-        showIdleNotification("等待耳机连接")
-        updateOverlayView()
-        BatteryStateHolder.update(
-            BatteryUiState(
-                serviceRunning = true,
-                deviceName = title,
-                deviceSubtitle = sub,
-                batteryLevel = -1,
-                diagnosticLog = log,
-                pairedDevices = list
-            )
-        )
-    }
-
-    private fun updateOverlayView() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val enabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, true)
-        val preview = prefs.getBoolean(KEY_OVERLAY_PREVIEW, false)
-        val isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-        val displayLevel = if (currentConnectedLevel in 0..100) currentConnectedLevel else if (preview) 70 else -1
-
-        if (!enabled || !Settings.canDrawOverlays(this) || !isPortrait || displayLevel !in 0..100) {
-            removeOverlayView()
-            return
-        }
-
-        if (StatusBarAccessibilityService.isRunning) {
-            isStatusBarVisible = StatusBarAccessibilityService.lastStatusBarVisible
-        }
-
-        val iconStyle = getIconStyle()
-        val xDp = prefs.getInt(KEY_OVERLAY_X, 64)
-        val yDp = prefs.getInt(KEY_OVERLAY_Y, 12)
-        val sizeDp = prefs.getInt(KEY_OVERLAY_SIZE, 20)
-        val autoFollow = prefs.getBoolean(KEY_AUTO_FOLLOW_LEFT, true)
-        val gapDp = prefs.getInt(KEY_FOLLOW_GAP_DP, 4)
-
-        val yPx = dpToPx(yDp)
-        val heightPx = dpToPx(sizeDp)
-        val widthPx = if (iconStyle == STYLE_BATTERY) (heightPx * 1.38f).toInt() else heightPx
-        val containerHeight = yPx + heightPx
-        overlaySlideDistance = containerHeight.toFloat()
-        val bitmap = createOverlayGraphic(displayLevel, iconStyle)
-
-        val screenWidth = resources.displayMetrics.widthPixels
-        val maxSafeLeftPx = ((screenWidth * 0.43f).toInt() - widthPx).coerceAtLeast(dpToPx(8))
-        val targetX = if (autoFollow && StatusBarAccessibilityService.isRunning && StatusBarAccessibilityService.lastLeftEdgePx > 0) {
-            (StatusBarAccessibilityService.lastLeftEdgePx + dpToPx(gapDp)).coerceIn(dpToPx(8), maxSafeLeftPx)
-        } else {
-            dpToPx(xDp)
-        }
-
-        if (overlayView == null || currentOverlayX < 0) {
-            currentOverlayX = targetX
-        }
-
-        val params = WindowManager.LayoutParams(
-            widthPx,
-            containerHeight,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = currentOverlayX
-            y = 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                fitInsetsTypes = 0
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
-
-        val wm = getSystemService(WindowManager::class.java) ?: return
-        try {
-            if (overlayView == null) {
-                val iv = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    setImageBitmap(bitmap)
-                    translationY = if (isStatusBarVisible) 0f else -overlaySlideDistance
-                    alpha = if (isStatusBarVisible) 1f else 0f
-                }
-                val container = FrameLayout(this).apply {
-                    addView(
-                        iv,
-                        FrameLayout.LayoutParams(widthPx, heightPx).apply {
-                            topMargin = yPx
-                        }
-                    )
-                    setOnApplyWindowInsetsListener { _, insets ->
-                        if (!StatusBarAccessibilityService.isRunning) {
-                            val visible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                insets.isVisible(WindowInsets.Type.statusBars())
-                            } else {
-                                @Suppress("DEPRECATION")
-                                insets.systemWindowInsetTop > 0
-                            }
-                            if (isStatusBarVisible != visible) {
-                                isStatusBarVisible = visible
-                                animateOverlayBarState(iv, visible)
-                            }
-                        }
-                        insets
-                    }
-                }
-                wm.addView(container, params)
-                container.requestApplyInsets()
-                overlayView = container
-                overlayIconView = iv
+        val diagnostic = buildString {
+            append("监听正常 · ")
+            append(if (locked) "锁定模式" else "自动识别")
+            append("\n目标耳机：$name")
+            if (last != null) {
+                val date = Date(System.currentTimeMillis() - (now - last.receivedAt).coerceAtLeast(0))
+                val time = DateFormat.getTimeFormat(this@BatteryMonitorService).format(date)
+                append("\n")
+                append(if (value == null) "上次读数" else "当前电量")
+                append("：${last.level}% · ${last.source.label} · $time")
             } else {
-                overlayIconView?.let { iv ->
-                    iv.setImageBitmap(bitmap)
-                    iv.layoutParams = FrameLayout.LayoutParams(widthPx, heightPx).apply {
-                        topMargin = yPx
-                    }
-                    iv.translationY = if (isStatusBarVisible) 0f else -overlaySlideDistance
-                    iv.alpha = if (isStatusBarVisible) 1f else 0f
-                }
-                wm.updateViewLayout(overlayView, params)
-                if (currentOverlayX != targetX) {
-                    animateOverlayXTo(targetX)
-                }
+                append("\n电量：等待耳机上报")
             }
-        } catch (_: Exception) {
-            removeOverlayView()
+            bleStatus[address]?.let { append("\n$it") }
         }
+        val subtitle = when {
+            value != null -> "已连接 · ${value.source.label}"
+            gattReader.isReading(address) -> "已连接 · 正在读取电量"
+            last != null -> "已连接 · 等待新的电量读数"
+            else -> "已连接 · 暂无电量读数"
+        }
+        return BatteryUiState(true, name, subtitle, value?.level ?: -1, diagnostic, paired)
     }
 
-    fun handleExternalStatusBarVisibility(visible: Boolean) {
-        mainHandler.post {
-            if (isStatusBarVisible != visible) {
-                isStatusBarVisible = visible
-                overlayIconView?.let { iv ->
-                    animateOverlayBarState(iv, visible)
-                }
-            }
+    private fun publishUi() {
+        if (!ready) return
+        val level = ui.batteryLevel.takeIf { it in 0..100 }
+        val position = overlay.update(prefs.getBoolean(KEY_OVERLAY_ENABLED, true), level ?: 70.takeIf { preview })
+        val notificationTitle = if (level == null) ui.deviceSubtitle else ui.deviceName
+        val notificationKey = Triple(notificationTitle, level ?: -1, getIconStyle())
+        if (notificationKey != lastNotification) {
+            if (level == null) showIdleNotification(notificationTitle) else updateConnectedNotification(ui.deviceName, level)
+            lastNotification = notificationKey
         }
+        val notifications = getSystemService(NotificationManager::class.java)
+        val notificationsEnabled = notifications?.areNotificationsEnabled() == true &&
+            notifications.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
+        val notificationsStatus = if (notificationsEnabled) "已启用" else "系统设置中未允许"
+        val displayed = ui.copy(diagnosticLog = "${ui.diagnosticLog}\n顶部贴片：$position\n通知卡片：$notificationsStatus")
+        if (BatteryStateHolder.currentState != displayed) BatteryStateHolder.update(displayed)
     }
 
-    fun handleExternalLeftEdgeChanged(rightPx: Int) {
-        mainHandler.post {
-            if (overlayView != null) {
-                updateOverlayView()
-            }
-        }
+    private fun stopForPermission() {
+        ready = false
+        MonitorStart.recordFailure(this, "蓝牙监听已停止", "附近设备权限不可用")
+        stopSelf()
     }
 
-    private fun animateOverlayXTo(targetX: Int) {
-        val startX = currentOverlayX
-        if (startX == targetX) return
-        xSlideAnimator?.cancel()
-        xSlideAnimator = ValueAnimator.ofInt(startX, targetX).apply {
-            duration = 140L
-            interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-            addUpdateListener { anim ->
-                val view = overlayView ?: return@addUpdateListener
-                val v = anim.animatedValue as Int
-                currentOverlayX = v
-                try {
-                    val lp = view.layoutParams as? WindowManager.LayoutParams ?: return@addUpdateListener
-                    lp.x = v
-                    getSystemService(WindowManager::class.java)?.updateViewLayout(view, lp)
-                } catch (_: Exception) {
-                }
-            }
-            start()
-        }
+    private fun isWearable(device: BluetoothDevice): Boolean {
+        if (device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.WEARABLE) return true
+        val name = device.name.orEmpty().uppercase(Locale.ROOT)
+        return name.contains("WATCH") || name.contains("BAND") || name.contains("手环") || name.contains("手表")
     }
 
-    private fun animateOverlayBarState(iv: ImageView, visible: Boolean) {
-        iv.animate().cancel()
-        val targetY = if (visible) 0f else -overlaySlideDistance
-        val targetAlpha = if (visible) 1f else 0f
-        val duration = if (StatusBarAccessibilityService.isRunning) {
-            if (visible) 55L else 45L
-        } else {
-            if (visible) 75L else 60L
-        }
-        iv.animate()
-            .translationY(targetY)
-            .alpha(targetAlpha)
-            .setDuration(duration)
-            .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-            .start()
-    }
-
-    private fun removeOverlayView() {
-        xSlideAnimator?.cancel()
-        xSlideAnimator = null
-        currentOverlayX = -1
-        val view = overlayView ?: return
-        overlayView = null
-        overlayIconView = null
-        isInsetsAnimating = false
-        isStatusBarVisible = true
-        try {
-            getSystemService(WindowManager::class.java)?.removeView(view)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density + 0.5f).toInt()
-
-    private fun createOverlayGraphic(level: Int, iconStyle: Int): Bitmap {
-        val accent = getLevelColor(level)
-        val endColor = when {
-            level <= 20 -> Color.parseColor("#DC2626")
-            level <= 45 -> Color.parseColor("#D97706")
-            else -> Color.parseColor("#059669")
-        }
-        val text = level.toString()
-
-        return when (iconStyle) {
-            STYLE_BATTERY -> {
-                val w = 192
-                val h = 140
-                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-
-                val bodyRect = RectF(4f, 12f, 170f, 128f)
-                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(), accent, endColor, Shader.TileMode.CLAMP)
-                }
-                canvas.drawRoundRect(bodyRect, 28f, 28f, bgPaint)
-
-                val tipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = endColor
-                    style = Paint.Style.FILL
-                }
-                canvas.drawRoundRect(RectF(174f, 44f, 188f, 96f), 8f, 8f, tipPaint)
-
-                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
-                    textAlign = Paint.Align.CENTER
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textSize = if (level == 100) 64f else 80f
-                }
-                val fm = textPaint.fontMetrics
-                canvas.drawText(text, bodyRect.centerX(), bodyRect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
-                bitmap
-            }
-
-            STYLE_RING -> {
-                val size = 144
-                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-
-                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(185, 18, 22, 30)
-                    style = Paint.Style.FILL
-                }
-                canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, bgPaint)
-
-                val pad = 14f
-                val oval = RectF(pad, pad, size - pad, size - pad)
-                val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(75, 255, 255, 255)
-                    style = Paint.Style.STROKE
-                    strokeWidth = 14f
-                }
-                canvas.drawOval(oval, trackPaint)
-
-                val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = accent
-                    style = Paint.Style.STROKE
-                    strokeWidth = 14f
-                    strokeCap = Paint.Cap.ROUND
-                }
-                canvas.drawArc(oval, -90f, 360f * (level / 100f), false, arcPaint)
-
-                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
-                    textAlign = Paint.Align.CENTER
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textSize = if (level == 100) 44f else 58f
-                }
-                val fm = textPaint.fontMetrics
-                canvas.drawText(text, size / 2f, size / 2f - (fm.ascent + fm.descent) / 2f, textPaint)
-                bitmap
-            }
-
-            else -> {
-                val size = 144
-                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-                val badgeRect = RectF(4f, 4f, size - 4f, size - 4f)
-                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), accent, endColor, Shader.TileMode.CLAMP)
-                }
-                canvas.drawRoundRect(badgeRect, 36f, 36f, bgPaint)
-
-                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
-                    textAlign = Paint.Align.CENTER
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textSize = if (level == 100) 58f else 76f
-                }
-                val fm = textPaint.fontMetrics
-                canvas.drawText(text, badgeRect.centerX(), badgeRect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
-                bitmap
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun tryReadGattBattery(device: BluetoothDevice) {
-        try {
-            activeGatt?.close()
-            activeGatt = device.connectGatt(this, false, object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        gatt.discoverServices()
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        gatt.close()
-                    }
-                }
-
-                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                    val charac = gatt.getService(BATTERY_SERVICE_UUID)
-                        ?.getCharacteristic(BATTERY_LEVEL_CHAR_UUID)
-                    if (charac != null) {
-                        gatt.readCharacteristic(charac)
-                    } else {
-                        gatt.close()
-                    }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onCharacteristicRead(
-                    gatt: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    status: Int
-                ) {
-                    if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == BATTERY_LEVEL_CHAR_UUID) {
-                        val level = characteristic.getIntValue(BluetoothGattCharacteristic.FORMAT_UINT8, 0)
-                        if (level != null && level in 0..100) {
-                            cachedLevels[device.address] = level
-                            mainHandler.post { refreshAudioDeviceBattery() }
-                        }
-                    }
-                    gatt.close()
-                }
-            })
-        } catch (_: Exception) {
-        }
-    }
+    private fun isX5(name: String): Boolean = name.contains("SHEYIN", ignoreCase = true) ||
+        name.contains("奢音") || name.equals("X5", ignoreCase = true)
 
     @Suppress("DEPRECATION")
-    private fun getDeviceExtra(intent: Intent): BluetoothDevice? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun getDeviceExtra(intent: Intent): BluetoothDevice? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
         } else {
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         }
-    }
-
-    private fun isDeviceConnectedReflection(device: BluetoothDevice): Boolean = try {
-        val method = device.javaClass.getMethod("isConnected")
-        method.invoke(device) as Boolean
-    } catch (_: Exception) {
-        false
-    }
 
     private fun getBatteryLevelReflection(device: BluetoothDevice): Int = try {
-        val method = device.javaClass.getMethod("getBatteryLevel")
-        method.invoke(device) as Int
-    } catch (_: Exception) {
+        device.javaClass.getMethod("getBatteryLevel").invoke(device) as? Int ?: -1
+    } catch (_: ReflectiveOperationException) {
+        -1
+    } catch (_: SecurityException) {
         -1
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (ready) {
+            overlay.remove()
+            publishUi()
+        }
+    }
+
+    override fun onDestroy() {
+        ready = false
+        if (instance === this) instance = null
+        if (receiversRegistered) unregisterReceiver(bluetoothReceiver)
+        audioManager?.unregisterAudioDeviceCallback(audioCallback)
+        handler.removeCallbacksAndMessages(null)
+        gattReader.cancel()
+        profiles.forEach { (profile, proxy) -> adapter?.closeProfileProxy(profile, proxy) }
+        overlay.remove()
+        val failure = MonitorStart.lastFailure(this)
+        BatteryStateHolder.update(BatteryUiState(diagnosticLog = failure ?: "监听已停止"))
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
     private fun getIconStyle(): Int {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getInt(KEY_ICON_STYLE, STYLE_BADGE)
@@ -995,7 +716,7 @@ class BatteryMonitorService : Service() {
         }
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(IconCompat.createWithBitmap(cardBitmap))
+            .setSmallIcon(R.drawable.ic_stat_headset)
             .setLargeIcon(cardBitmap)
             .setColor(accent)
             .setCustomContentView(views)
@@ -1044,13 +765,13 @@ class BatteryMonitorService : Service() {
     }
 
     private fun postNotification(notification: Notification) {
-        if (!isForegroundStarted) {
+        if (!foregroundStarted) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(NOTIFY_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             } else {
                 startForeground(NOTIFY_ID, notification)
             }
-            isForegroundStarted = true
+            foregroundStarted = true
         } else {
             getSystemService(NotificationManager::class.java).notify(NOTIFY_ID, notification)
         }
@@ -1064,30 +785,4 @@ class BatteryMonitorService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    override fun onDestroy() {
-        if (instance === this) instance = null
-        removeOverlayView()
-        try { unregisterReceiver(btReceiver) } catch (_: Exception) {}
-        activeGatt?.close()
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        headsetProxy?.let { adapter?.closeProfileProxy(BluetoothProfile.HEADSET, it) }
-        a2dpProxy?.let { adapter?.closeProfileProxy(BluetoothProfile.A2DP, it) }
-        isForegroundStarted = false
-
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val userStopped = prefs.getBoolean(KEY_USER_STOPPED, false)
-        val keepAlive = prefs.getBoolean(KEY_KEEP_ALIVE, true)
-        if (userStopped || !keepAlive) {
-            syncWatchdogSchedule()
-        } else {
-            scheduleQuickRestart()
-        }
-
-        BatteryStateHolder.update(
-            BatteryStateHolder.currentState.copy(serviceRunning = false)
-        )
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
 }
