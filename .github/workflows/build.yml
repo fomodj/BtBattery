@@ -41,18 +41,18 @@ jobs:
           apk=app/build/outputs/apk/debug/app-debug.apk
           "$apksigner" verify --print-certs "$apk"
           badging="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk")"
-          grep -F "name='com.example.btbattery' versionCode='8' versionName='5.0.1'" <<< "$badging"
+          grep -F "name='com.example.btbattery' versionCode='9' versionName='5.0.2'" <<< "$badging"
           grep -Fx "application-label:'耳机电量'" <<< "$badging"
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: BtBattery-5.0.1-APK
+          name: BtBattery-5.0.2-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Upload unsigned release APK
         uses: actions/upload-artifact@v4
         with:
-          name: BtBattery-5.0.1-Unsigned
+          name: BtBattery-5.0.2-Unsigned
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
       - name: Sign and verify upgrade APK
@@ -78,8 +78,8 @@ jobs:
           mkdir -p signed
           "$apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --out signed/BtBattery-5.0.1.apk app/build/outputs/apk/release/app-release-unsigned.apk
-          report="$("$apksigner" verify --print-certs signed/BtBattery-5.0.1.apk)"
+            --out signed/BtBattery-5.0.2.apk app/build/outputs/apk/release/app-release-unsigned.apk
+          report="$("$apksigner" verify --print-certs signed/BtBattery-5.0.2.apk)"
           actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
           if [[ -z "$actual" || "$actual" != "$expected" ]]; then
@@ -90,6 +90,6 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.sign_release
         uses: actions/upload-artifact@v4
         with:
-          name: BtBattery-5.0.1-Upgrade
-          path: signed/BtBattery-5.0.1.apk
+          name: BtBattery-5.0.2-Upgrade
+          path: signed/BtBattery-5.0.2.apk
           if-no-files-found: error

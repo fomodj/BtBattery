@@ -93,7 +93,7 @@ class BatteryMonitorService : Service() {
     private var foregroundStarted = false
     private var manualRead = false
     private var lastNotification: Triple<String, Int, Int>? = null
-    private val overlay by lazy { StatusBarOverlay(this, ::publishUi) }
+    private val overlay by lazy { StatusBarOverlay(this) }
     private val gattReader by lazy {
         GattBatteryReader(this, handler) { address, level, status ->
             if (ready && address == targetAddress && address in connectedAddresses) {

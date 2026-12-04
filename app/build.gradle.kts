@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.btbattery"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "5.0.1"
+        versionCode = 9
+        versionName = "5.0.2"
         manifestPlaceholders["btBatteryAppLabel"] = "耳机电量"
     }
 

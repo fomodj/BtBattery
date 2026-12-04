@@ -138,7 +138,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="自动对齐状态栏。空间不足时显示在状态栏下方。"
+                    android:text="贴片显示在屏幕顶部状态栏，尺寸自动设置。"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
