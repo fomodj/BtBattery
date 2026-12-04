@@ -345,7 +345,9 @@ class BatteryMonitorService : Service() {
         val newConnections = connected.keys - connectedAddresses
         connectedAddresses = connected.keys.toSet()
         connected.forEach { (address, device) ->
-            if (address in newConnections || manualRead) readSystemSnapshot(device, now)
+            if (address in newConnections || manualRead || address == targetAddress) {
+                readSystemSnapshot(device, now)
+            }
         }
 
         val a2dp = profiles[BluetoothProfile.A2DP] as? BluetoothA2dp
@@ -398,13 +400,15 @@ class BatteryMonitorService : Service() {
 
     private fun readSystemSnapshot(device: BluetoothDevice, now: Long) {
         val address = device.address
+        val current = readings.current(address, now)
+        if (current != null && current.source != BatterySource.SYSTEM_SNAPSHOT) return
         val level = getBatteryLevelReflection(device)
         if (level !in 0..100) return
-        val last = lastSystemLevel.put(address, level)
-        val reading = readings.current(address, now)
-        if (address in previouslyDisconnected && last == level && reading == null) return
-        if (address in previouslyDisconnected && last == level && reading?.source == BatterySource.SYSTEM_SNAPSHOT) return
-        if (reading == null || last != level) readings.record(address, level, BatterySource.SYSTEM_SNAPSHOT, now)
+        val priorSystemLevel = lastSystemLevel.put(address, level)
+        if (priorSystemLevel == level &&
+            (address in previouslyDisconnected || readings.lastInConnection(address) != null)
+        ) return
+        readings.record(address, level, BatterySource.SYSTEM_SNAPSHOT, now)
     }
 
     private fun describeTarget(
@@ -446,7 +450,14 @@ class BatteryMonitorService : Service() {
     private fun publishUi() {
         if (!ready) return
         val level = ui.batteryLevel.takeIf { it in 0..100 }
-        val position = overlay.update(prefs.getBoolean(KEY_OVERLAY_ENABLED, true), level ?: 70.takeIf { preview })
+        val lastLevel = targetAddress?.let(readings::lastInConnection)?.level
+        val position = overlay.update(
+            enabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, true),
+            level = level ?: lastLevel,
+            connected = targetAddress != null,
+            preview = preview,
+            stale = level == null && lastLevel != null
+        )
         val notificationTitle = if (level == null) ui.deviceSubtitle else ui.deviceName
         val notificationKey = Triple(notificationTitle, level ?: -1, getIconStyle())
         if (notificationKey != lastNotification) {

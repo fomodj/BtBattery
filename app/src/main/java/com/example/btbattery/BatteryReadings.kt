@@ -27,6 +27,8 @@ internal class BatteryReadings {
     fun current(address: String, now: Long): BatteryReading? =
         active[address]?.takeIf { now - it.receivedAt < FRESH_FOR_MS }
 
+    fun lastInConnection(address: String): BatteryReading? = active[address]
+
     fun last(address: String): BatteryReading? = history[address]
 
     fun disconnected(address: String) {

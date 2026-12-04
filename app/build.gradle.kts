@@ -10,19 +10,9 @@ android {
         applicationId = "com.example.btbattery"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "5.0"
+        versionCode = 8
+        versionName = "5.0.1"
         manifestPlaceholders["btBatteryAppLabel"] = "耳机电量"
-    }
-
-    buildTypes {
-        create("preview") {
-            initWith(getByName("debug"))
-            applicationIdSuffix = ".preview"
-            versionNameSuffix = "-preview"
-            manifestPlaceholders["btBatteryAppLabel"] = "耳机电量预览"
-            matchingFallbacks.add("debug")
-        }
     }
 
     compileOptions {

@@ -16,8 +16,10 @@ class StatusBarAccessibilityService : AccessibilityService() {
         internal var geometry: StatusBarGeometry? = null
             private set
 
-        internal var connected: Boolean = false
+        internal var activeService: StatusBarAccessibilityService? = null
             private set
+
+        internal val connected: Boolean get() = activeService != null
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -28,7 +30,7 @@ class StatusBarAccessibilityService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
-        connected = true
+        activeService = this
         handler.post(barUpdate)
     }
 
@@ -46,7 +48,7 @@ class StatusBarAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         handler.removeCallbacks(barUpdate)
-        connected = false
+        if (activeService === this) activeService = null
         publish(null)
         super.onDestroy()
     }

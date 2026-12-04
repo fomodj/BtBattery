@@ -6,131 +6,209 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
+import android.graphics.Point
 import android.graphics.Typeface
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Build
 import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class StatusBarOverlay(
     private val context: Context,
-    private val onInsetsChanged: () -> Unit
+    private val onPlacementChanged: () -> Unit
 ) {
-    private val windowManager = context.getSystemService(WindowManager::class.java)
-    private var attached: BatteryIcon? = null
-    private var lastLayout: OverlayLayout? = null
-    private var insets: WindowInsetsCompat? = null
-
-    fun update(enabled: Boolean, level: Int?): String {
-        when {
-            !enabled -> return removeAndReport("已关闭")
-            !Settings.canDrawOverlays(context) -> return removeAndReport("缺少悬浮窗权限")
-            context.resources.configuration.orientation != Configuration.ORIENTATION_PORTRAIT ->
-                return removeAndReport("横屏已隐藏")
-            level == null -> return removeAndReport("等待有效电量")
-        }
-
-        val wm = windowManager ?: return removeAndReport("无法取得窗口管理器")
-        val displayBounds: Rect
-        val baseInsets: WindowInsetsCompat?
+    private val applicationWindowContext by lazy {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = wm.maximumWindowMetrics
-            displayBounds = metrics.bounds
-            baseInsets = WindowInsetsCompat.toWindowInsetsCompat(metrics.windowInsets)
+            val primaryDisplay = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+            primaryDisplay?.let {
+                context.createDisplayContext(it).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            } ?: context
         } else {
-            @Suppress("DEPRECATION")
-            displayBounds = Rect().also { wm.defaultDisplay.getRectSize(it) }
-            baseInsets = null
-        }
-
-        val systemBar = StatusBarAccessibilityService.geometry
-        val currentInsets = insets
-        val statusType = WindowInsetsCompat.Type.statusBars()
-        val statusHeight = currentInsets?.getInsetsIgnoringVisibility(statusType)?.top?.takeIf { it > 0 }
-            ?: baseInsets?.getInsetsIgnoringVisibility(statusType)?.top?.takeIf { it > 0 }
-        val cutouts = currentInsets?.displayCutout?.boundingRects?.takeIf { it.isNotEmpty() }
-            ?: baseInsets?.displayCutout?.boundingRects.orEmpty()
-        val topCutout = cutouts.firstOrNull { it.top <= dp(8) && it.centerX() in
-            (displayBounds.width() / 3)..(displayBounds.width() * 2 / 3) }
-        val leftIcons = systemBar?.leftIcons
-        val systemBarBounds = systemBar?.bar
-
-        val iconHeight = leftIcons?.height()?.coerceIn(dp(10), dp(15)) ?: dp(12)
-        val iconWidth = (iconHeight * 1.95f).roundToInt()
-        val edgeGap = dp(4)
-        val endOfSlot = topCutout?.left?.minus(dp(7))
-            ?: (displayBounds.width() / 2 - dp(8))
-        val proposedX = leftIcons?.right?.plus(edgeGap) ?: topCutout?.let { endOfSlot - iconWidth }
-        val fits = proposedX != null && proposedX >= dp(8) && proposedX + iconWidth <= endOfSlot
-        val yCenter = leftIcons?.centerY()
-            ?: topCutout?.centerY()
-            ?: systemBarBounds?.centerY()
-            ?: statusHeight?.div(2)
-        val barVisible = (currentInsets?.isVisible(statusType) ?: true) || systemBar?.visible == true
-        val show = barVisible && fits && yCenter != null
-        val layout = if (show) {
-            OverlayLayout(proposedX!!, (yCenter!! - iconHeight / 2).coerceAtLeast(0), iconWidth, iconHeight, true)
-        } else {
-            // Keep a transparent window attached so visibility and cutout changes can be observed.
-            OverlayLayout(0, 0, 1, 1, false)
-        }
-
-        return try {
-            val icon = attached
-            if (icon == null) {
-                val newIcon = BatteryIcon(context)
-                newIcon.setLevel(level)
-                ViewCompat.setOnApplyWindowInsetsListener(newIcon) { view, next ->
-                    if (insets != next) {
-                        insets = next
-                        view.post { if (attached === view) onInsetsChanged() }
-                    }
-                    next
-                }
-                wm.addView(newIcon, createParams(layout))
-                attached = newIcon
-                lastLayout = layout
-                ViewCompat.requestApplyInsets(newIcon)
-            } else {
-                icon.setLevel(level)
-                if (layout != lastLayout) {
-                    wm.updateViewLayout(icon, createParams(layout))
-                    lastLayout = layout
-                }
-            }
-            when {
-                !barVisible -> "全屏时已隐藏"
-                !fits -> "顶部暂无可用位置，电量仍在通知中"
-                !show -> "正在获取状态栏位置"
-                leftIcons != null -> "已对齐系统状态栏图标"
-                else -> "已按屏幕挖孔自动对齐"
-            }
-        } catch (_: SecurityException) {
-            removeAndReport("系统阻止了悬浮窗")
-        } catch (_: WindowManager.BadTokenException) {
-            removeAndReport("系统未接收悬浮窗")
-        } catch (_: IllegalArgumentException) {
-            removeAndReport("系统已移除悬浮窗")
+            context
         }
     }
 
+    private var attached: BatteryIcon? = null
+    private var currentWindow: WindowTarget? = null
+    private var rejectedAlignment = false
+    private var statusBarWasVisible = false
+    private var statusBarHidden = false
+    private var lastPlacement: StatusBarPlacement? = null
+
+    fun update(enabled: Boolean, level: Int?, connected: Boolean, preview: Boolean, stale: Boolean): String {
+        if (!enabled) return removeAndReport("已关闭")
+        if (context.resources.configuration.orientation != Configuration.ORIENTATION_PORTRAIT) {
+            rejectedAlignment = false
+            return removeAndReport("横屏已隐藏")
+        }
+        if (level == null && !connected && !preview) return removeAndReport("等待耳机连接")
+        val label = when {
+            level != null && stale -> "~$level"
+            level != null -> "$level"
+            preview -> "70"
+            else -> "–"
+        }
+
+        val geometry = StatusBarAccessibilityService.geometry
+        val service = StatusBarAccessibilityService.activeService
+        val appAllowed = Settings.canDrawOverlays(context)
+        if (!appAllowed && service == null) return removeAndReport("请授予悬浮窗权限")
+        val appContext = applicationWindowContext
+        val appManager = appContext.getSystemService(WindowManager::class.java)
+            ?: return removeAndReport("系统窗口暂不可用")
+        val screen = screenLayout(appManager)
+        val density = context.resources.displayMetrics.density
+        val lens = screen.cutout
+        val systemBar = geometry?.bar
+        val icons = geometry?.leftIcons
+        val statusHeight = maxOf(screen.statusHeight, systemBar?.bottom ?: 0, lens?.bottom ?: 0)
+        val nativePosition = StatusBarPlacement.aligned(
+            screen.width, statusHeight, lens?.left, icons?.right, icons?.centerY(), icons?.height(), density
+        )
+        val accessibilityManager = service?.getSystemService(WindowManager::class.java)
+        val nativeTarget = accessibilityManager?.let { WindowTarget(it, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) }
+
+        if (!rejectedAlignment && nativeTarget != null && nativePosition != null &&
+            show(nativeTarget, nativePosition, label, centered = false)
+        ) {
+            return describe(label, stale, "已在状态栏图标旁显示")
+        }
+        if (statusBarHidden && !preview && geometry == null) {
+            attached?.visibility = View.INVISIBLE
+            return "全屏时已隐藏"
+        }
+
+        val fallback = StatusBarPlacement.belowBar(screen.width, statusHeight, density)
+        val fallbackTarget = if (appAllowed) {
+            WindowTarget(appManager, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+        } else {
+            nativeTarget ?: return removeAndReport("请授予悬浮窗权限")
+        }
+        if (!show(fallbackTarget, fallback, label, centered = true)) {
+            return removeAndReport("系统暂未允许贴片，电量仍可在应用或通知中查看")
+        }
+        return describe(label, stale, "已在状态栏下方居中显示")
+    }
+
+    private fun describe(label: String, stale: Boolean, placement: String): String = when {
+        label == "–" -> "$placement · 等待耳机上报"
+        stale -> "$placement · ~ 表示上次电量"
+        else -> placement
+    }
+
+    private fun screenLayout(wm: WindowManager): ScreenLayout {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = wm.maximumWindowMetrics
+            val insets = metrics.windowInsets
+            val width = metrics.bounds.width()
+            val cutout = insets.displayCutout?.boundingRects?.firstOrNull {
+                it.top <= (context.resources.displayMetrics.density * 8f).roundToInt() &&
+                    it.centerX() in (width / 3)..(width * 2 / 3)
+            }
+            return ScreenLayout(width, insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top, cutout)
+        }
+        val size = Point()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealSize(size)
+        return ScreenLayout(size.x, 0, null)
+    }
+
+    private fun show(target: WindowTarget, placement: StatusBarPlacement, label: String, centered: Boolean): Boolean {
+        if (currentWindow != target) detach()
+        return try {
+            val existing = attached
+            if (existing == null) {
+                val ownerContext = if (target.type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
+                    applicationWindowContext
+                } else {
+                    StatusBarAccessibilityService.activeService ?: context
+                }
+                val view = BatteryIcon(ownerContext)
+                view.setLabel(label)
+                ViewCompat.setOnApplyWindowInsetsListener(view) { _, insets ->
+                    watchBarVisibility(insets, view)
+                    insets
+                }
+                target.manager.addView(view, params(target.type, placement, centered))
+                attached = view
+                currentWindow = target
+                lastPlacement = placement
+                ViewCompat.requestApplyInsets(view)
+                checkAlignedBounds(view, placement, centered)
+            } else {
+                existing.setLabel(label)
+                existing.visibility = View.VISIBLE
+                if (lastPlacement != placement) {
+                    target.manager.updateViewLayout(existing, params(target.type, placement, centered))
+                    lastPlacement = placement
+                    checkAlignedBounds(existing, placement, centered)
+                }
+            }
+            true
+        } catch (_: WindowManager.BadTokenException) {
+            detach()
+            false
+        } catch (_: SecurityException) {
+            detach()
+            false
+        } catch (_: IllegalArgumentException) {
+            detach()
+            false
+        }
+    }
+
+    private fun checkAlignedBounds(view: View, expected: StatusBarPlacement, centered: Boolean) {
+        if (centered) return
+        view.postOnAnimation {
+            if (attached !== view || !view.isLaidOut || lastPlacement != expected) return@postOnAnimation
+            val position = IntArray(2)
+            view.getLocationOnScreen(position)
+            val tolerance = 6f * context.resources.displayMetrics.density
+            if (abs(position[0] - expected.x) > tolerance || abs(position[1] - expected.y) > tolerance) {
+                rejectedAlignment = true
+                onPlacementChanged()
+            }
+        }
+    }
+
+    private fun watchBarVisibility(insets: WindowInsetsCompat, view: View) {
+        val type = WindowInsetsCompat.Type.statusBars()
+        if (insets.getInsetsIgnoringVisibility(type).top <= 0) return
+        val visible = insets.isVisible(type)
+        if (visible) statusBarWasVisible = true
+        val hidden = statusBarWasVisible && !visible
+        if (statusBarHidden == hidden) return
+        statusBarHidden = hidden
+        view.post { if (attached === view) onPlacementChanged() }
+    }
+
     fun remove() {
-        val icon = attached ?: return
+        rejectedAlignment = false
+        statusBarWasVisible = false
+        statusBarHidden = false
+        detach()
+    }
+
+    private fun detach() {
+        val view = attached
+        val target = currentWindow
         attached = null
-        lastLayout = null
-        insets = null
-        if (icon.isAttachedToWindow) {
+        currentWindow = null
+        lastPlacement = null
+        if (view != null && target != null) {
             try {
-                windowManager?.removeViewImmediate(icon)
+                target.manager.removeViewImmediate(view)
             } catch (_: IllegalArgumentException) {
-                // The window can already be detached when overlay permission is revoked.
+                // The system can detach a window when its permission or service is removed.
             }
         }
     }
@@ -140,88 +218,70 @@ internal class StatusBarOverlay(
         return reason
     }
 
-    private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).roundToInt()
-
-    private fun createParams(layout: OverlayLayout): WindowManager.LayoutParams {
-        val touchOpacity = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    private fun params(type: Int, placement: StatusBarPlacement, centered: Boolean): WindowManager.LayoutParams {
+        val appOverlay = type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        val opacity = if (appOverlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             context.getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch ?: 0.8f
         } else {
             1f
         }
         return WindowManager.LayoutParams(
-            layout.width,
-            layout.height,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            placement.width,
+            placement.height,
+            type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.LEFT
-            x = layout.x
-            y = layout.y
-            alpha = if (layout.visible) touchOpacity else 0f
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                fitInsetsTypes = 0
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            gravity = Gravity.TOP or if (centered) Gravity.CENTER_HORIZONTAL else Gravity.LEFT
+            x = if (centered) 0 else placement.x
+            y = placement.y
+            alpha = opacity
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setFitInsetsTypes(0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
     }
 
-    private data class OverlayLayout(
-        val x: Int,
-        val y: Int,
-        val width: Int,
-        val height: Int,
-        val visible: Boolean
-    )
+    private data class WindowTarget(val manager: WindowManager, val type: Int)
+    private data class ScreenLayout(val width: Int, val statusHeight: Int, val cutout: android.graphics.Rect?)
 
     private class BatteryIcon(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             textAlign = Paint.Align.CENTER
         }
-        private var level = -1
+        private var label = ""
 
         init {
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
-        fun setLevel(value: Int) {
-            if (level != value) {
-                level = value
+        fun setLabel(value: String) {
+            if (label != value) {
+                label = value
                 invalidate()
             }
         }
 
         override fun onDraw(canvas: Canvas) {
-            if (level !in 0..100 || width < 2 || height < 2) return
+            if (label.isBlank() || width == 0 || height == 0) return
             canvas.save()
-            canvas.scale(width / 24f, height / 12f)
-            val darkUi = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-                Configuration.UI_MODE_NIGHT_YES
-            val foreground = if (darkUi) Color.WHITE else Color.BLACK
-            val outline = if (darkUi) Color.BLACK else Color.WHITE
-            paint.style = Paint.Style.STROKE
-            paint.color = outline
-            paint.strokeWidth = 2.6f
-            canvas.drawRoundRect(1.5f, 1.5f, 21.3f, 10.5f, 2f, 2f, paint)
-            paint.color = foreground
-            paint.strokeWidth = 1.3f
-            canvas.drawRoundRect(1.5f, 1.5f, 21.3f, 10.5f, 2f, 2f, paint)
+            canvas.scale(width / 34f, height / 16f)
             paint.style = Paint.Style.FILL
-            canvas.drawRoundRect(22.6f, 4.25f, 23.9f, 7.75f, 0.65f, 0.65f, paint)
-            paint.textSize = 7.2f
-            paint.color = outline
-            paint.strokeWidth = 1.5f
+            paint.color = Color.argb(220, 24, 24, 24)
+            canvas.drawRoundRect(1f, 1.6f, 30.2f, 14.4f, 3f, 3f, paint)
+            paint.color = Color.WHITE
             paint.style = Paint.Style.STROKE
-            canvas.drawText(level.toString(), 11.4f, 8.5f, paint)
-            paint.color = foreground
+            paint.strokeWidth = 1.15f
+            canvas.drawRoundRect(1f, 1.6f, 30.2f, 14.4f, 3f, 3f, paint)
             paint.style = Paint.Style.FILL
-            canvas.drawText(level.toString(), 11.4f, 8.5f, paint)
+            canvas.drawRoundRect(31.5f, 5.6f, 33.6f, 10.4f, 0.8f, 0.8f, paint)
+            paint.textSize = if (label.length > 3) 9f else 10.6f
+            val centerBaseline = 8f - (paint.ascent() + paint.descent()) / 2f
+            canvas.drawText(label, 15.6f, centerBaseline, paint)
             canvas.restore()
         }
     }

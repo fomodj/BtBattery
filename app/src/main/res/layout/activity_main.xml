@@ -138,7 +138,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="根据状态栏与屏幕挖孔自动匹配大小和位置"
+                    android:text="自动对齐状态栏。空间不足时显示在状态栏下方。"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 

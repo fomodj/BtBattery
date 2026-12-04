@@ -13,6 +13,7 @@ class BatteryReadingsTest {
         readings.disconnected("headset")
 
         assertNull(readings.current("headset", 101))
+        assertNull(readings.lastInConnection("headset"))
         assertEquals(80, readings.last("headset")?.level)
 
         readings.record("headset", 95, BatterySource.SYSTEM_EVENT, 110)
@@ -29,5 +30,6 @@ class BatteryReadingsTest {
         assertEquals(30, readings.current("other", 100)?.level)
         assertNull(readings.current("headset", 100 + BatteryReadings.FRESH_FOR_MS))
         assertEquals(BatterySource.BLE, readings.last("headset")?.source)
+        assertEquals(65, readings.lastInConnection("headset")?.level)
     }
 }
