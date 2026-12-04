@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main, codex/btbattery-5]
+    branches: [main]
   workflow_dispatch:
     inputs:
       sign_release:
@@ -31,8 +31,8 @@ jobs:
           gradle-version: '9.3.1'
       - name: Set up Android command-line tools
         uses: android-actions/setup-android@v3
-      - name: Install Android SDK
-        run: sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0'
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
       - name: Build APKs and check code
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assemblePreview :app:assembleRelease
       - name: Verify preview APK

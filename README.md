@@ -12,7 +12,7 @@ BtBattery 在应用和通知卡片里显示已连接蓝牙耳机的电量，也�
 
 ## 用 GitHub Actions 构建
 
-推送至 `main` 或 `codex/btbattery-5` 会运行 [Build APK](https://github.com/fomodj/BtBattery/actions/workflows/build.yml)。成功后，从该次运行的 **Artifacts** 下载并解压所需 APK。JDK、Gradle 和 Android SDK 由 GitHub 安装。
+推送至 `main` 会运行 [Build APK](https://github.com/fomodj/BtBattery/actions/workflows/build.yml)。成功后，从该次运行的 **Artifacts** 下载并解压所需 APK。JDK、Gradle 和 Android SDK 由 GitHub 安装。
 
 | 产物 | 用途 |
 | --- | --- |
@@ -29,7 +29,7 @@ BtBattery 在应用和通知卡片里显示已连接蓝牙耳机的电量，也�
 - Secrets `BTBATTERY_KEYSTORE_BASE64`、`BTBATTERY_STORE_PASSWORD`、`BTBATTERY_KEY_ALIAS`、`BTBATTERY_KEY_PASSWORD`。
 - Variable `BTBATTERY_CERT_SHA256`，填旧 APK 的签名证书 SHA-256 指纹。
 
-新版工作流合入默认分支后，从 **Run workflow** 勾选 `sign_release`。也可在自己的签名环境用旧私钥签署未签名包。建议保留旧 APK 和签名密钥库的备份。
+从 **Run workflow** 勾选 `sign_release`。也可在自己的签名环境用旧私钥签署未签名包。建议保留旧 APK 和签名密钥库的备份。
 
 ## 开发
 
