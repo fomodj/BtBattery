@@ -31,7 +31,8 @@ final class XiaomiIsland {
     static void decorate(Context context, Notification notification, String name, BatteryProtocol.Levels levels) {
         try {
             JSONObject icon = new JSONObject().put("type", 1).put("pic", ICON);
-            JSONObject text = new JSONObject().put("title", levels.text()).put("useHighLight", false);
+            String compact = "L" + BatteryProtocol.Levels.format(levels.left()) + " R" + BatteryProtocol.Levels.format(levels.right());
+            JSONObject text = new JSONObject().put("title", compact).put("useHighLight", false);
             JSONObject first = new JSONObject().put("type", 1).put("picInfo", icon).put("textInfo", text);
             JSONObject large = new JSONObject().put("imageTextInfoLeft", first);
             JSONObject small = new JSONObject().put("picInfo", icon);

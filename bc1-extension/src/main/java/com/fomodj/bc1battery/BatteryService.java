@@ -69,6 +69,7 @@ public final class BatteryService extends Service {
     private String deviceName = "Baseus BC1";
     private String island = "正在检测权限";
     private BluetoothAdapter adapter;
+    private ConnectPopup popup;
 
     private final BroadcastReceiver connectionChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -104,6 +105,7 @@ public final class BatteryService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        popup = new ConnectPopup(this, main);
         BluetoothManager bluetooth = getSystemService(BluetoothManager.class);
         adapter = bluetooth == null ? null : bluetooth.getAdapter();
         NotificationManager notifications = getSystemService(NotificationManager.class);
@@ -224,7 +226,7 @@ public final class BatteryService extends Service {
             levels = BatteryProtocol.read(socket.getInputStream());
             if (!levels.hasReading()) message = "耳机未返回可用电量";
         } catch (IOException | SecurityException | RejectedExecutionException error) {
-            message = "未读到电量。请用原版轻控刷新一次，再关闭轻控重试，检查连接是否被占用。";
+            message = "未读到电量。请确认 BC1 已连接手机，合盒再取出耳机后点「立即读取」。";
         } finally {
             if (timeout != null) timeout.cancel(false);
             if (socket != null) activeSocket.compareAndSet(socket, null);
@@ -242,7 +244,7 @@ public final class BatteryService extends Service {
             display(detail, show ? result : null, focusAllowed);
             if (show && !announced) {
                 announced = true;
-                connectionNotice(result);
+                if (!popup.show(deviceName, result)) connectionNotice(result);
             }
             schedule(show ? 60_000 : 30_000);
         });
@@ -254,6 +256,7 @@ public final class BatteryService extends Service {
         announced = false;
         reading = false;
         close(activeSocket.getAndSet(null));
+        if (popup != null) popup.remove();
         getSystemService(NotificationManager.class).cancel(CONNECT_ID);
     }
 

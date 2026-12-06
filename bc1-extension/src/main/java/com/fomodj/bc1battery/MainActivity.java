@@ -13,6 +13,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -49,6 +50,7 @@ public final class MainActivity extends Activity {
     private Button start;
     private Button stop;
     private Button notifications;
+    private Button popupPermission;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -105,6 +107,11 @@ public final class MainActivity extends Activity {
         notifications = button("允许通知");
         box.addView(notifications, spaced(12));
         notifications.setOnClickListener(v -> notificationSettings());
+
+        popupPermission = button("允许连接弹窗");
+        box.addView(popupPermission, spaced(4));
+        popupPermission.setOnClickListener(v -> startActivity(new Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
 
         island = text("", 14, SUB, false);
         box.addView(island, spaced(12));
@@ -182,6 +189,7 @@ public final class MainActivity extends Activity {
         stop.setVisibility(state.running() ? View.VISIBLE : View.GONE);
         NotificationManager manager = getSystemService(NotificationManager.class);
         notifications.setText(manager.areNotificationsEnabled() ? "通知设置" : "允许通知");
+        popupPermission.setText(Settings.canDrawOverlays(this) ? "连接弹窗已允许" : "允许连接弹窗");
     }
 
     private void notificationSettings() {

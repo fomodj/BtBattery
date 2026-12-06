@@ -35,12 +35,12 @@ jobs:
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --print-certs "$apk"
           badging="$("$tools/aapt2" dump badging "$apk")"
-          grep -F "name='com.fomodj.bc1battery'" <<< "$badging"
+          grep -F "name='com.fomodj.bc1battery' versionCode='2' versionName='0.2'" <<< "$badging"
           grep -Fx "application-label:'BC1 电量扩展'" <<< "$badging"
           mkdir -p delivery
-          cp "$apk" delivery/BC1-Battery-Extension-0.1.apk
+          cp "$apk" delivery/BC1-Battery-Extension-0.2.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: BC1-Battery-Extension-0.1
-          path: delivery/BC1-Battery-Extension-0.1.apk
+          name: BC1-Battery-Extension-0.2
+          path: delivery/BC1-Battery-Extension-0.2.apk
           if-no-files-found: error
