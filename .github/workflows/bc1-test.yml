@@ -1,0 +1,46 @@
+name: Build BC1 battery extension
+
+on:
+  push:
+    branches: [main]
+    paths: ['bc1-extension/**', '.github/workflows/bc1-test.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+      - name: Test and build BC1 APK
+        working-directory: bc1-extension
+        run: gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Verify APK signature and identity
+        run: |
+          apk="$(find bc1-extension/build/outputs/apk/debug -maxdepth 1 -type f -name '*-debug.apk' -print -quit)"
+          test -n "$apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs "$apk"
+          badging="$("$tools/aapt2" dump badging "$apk")"
+          grep -F "name='com.fomodj.bc1battery'" <<< "$badging"
+          grep -Fx "application-label:'BC1 电量扩展'" <<< "$badging"
+          mkdir -p delivery
+          cp "$apk" delivery/BC1-Battery-Extension-0.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BC1-Battery-Extension-0.1
+          path: delivery/BC1-Battery-Extension-0.1.apk
+          if-no-files-found: error
